@@ -54,3 +54,29 @@ def test_metrics_and_intelligence_api(tmp_path):
     assert client.get("/v1/metrics",headers=AUTH).json()["settled_count"] == 0
     data = client.post("/v1/intelligence",headers=AUTH,json=REQUEST.model_dump()).json()
     assert data["offers"][0]["agent"] == "orion"
+
+def test_evaluator_falls_back_when_evidence_missing(monkeypatch):
+    import commerce.workflow as runtime
+    from commerce.graph import retrieve
+    request = OrderRequest(capability="research", goal="Research", budget=250000)
+    offers = retrieve(request)
+    offers[0].evidence = []
+    monkeypatch.setattr(runtime, "retrieve", lambda _: offers)
+    result = runtime.plan_order(request)
+    assert result.offer.agent == "orion"
+    assert result.decision == "allow"
+
+def test_concurrent_daily_cap(tmp_path):
+    from commerce.store import Conflict
+    store = Store(str(tmp_path/"cap.db"))
+    orders = [store.create("tenant",f"request-{i:03}",REQUEST) for i in range(28)]
+    def settle(order):
+        try:
+            return store.settle("tenant",order.id).status
+        except Conflict:
+            return "blocked"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(settle,orders))
+    assert outcomes.count("settled") == 25
+    assert outcomes.count("blocked") == 3
+    assert store.metrics("tenant")["settled_micro_usdc"] == 2_000_000

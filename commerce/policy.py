@@ -1,5 +1,5 @@
 from .models import Offer, OrderRequest
-from .graph import AGENTS, BLOCKED_WALLETS
+from .graph import AGENTS, BLOCKED_WALLETS, RegistryGraph
 
 MAX_ORDER = 500_000
 APPROVAL_THRESHOLD = 100_000
@@ -9,7 +9,7 @@ def decide(request: OrderRequest, offer: Offer | None) -> tuple[str, str]:
     if offer is None:
         return "deny", "No trusted provider matches capability and budget"
     profile = AGENTS.get(offer.agent)
-    if not profile or offer.wallet in BLOCKED_WALLETS:
+    if not profile or offer.wallet in BLOCKED_WALLETS or not RegistryGraph(AGENTS).trust().get(offer.agent, False):
         return "deny", "Unknown or blocked provider"
     if (offer.wallet != profile["wallet"] or offer.price != profile["price"]
             or offer.reputation != profile["rep"] or offer.capability != request.capability

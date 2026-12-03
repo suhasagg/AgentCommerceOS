@@ -25,8 +25,26 @@ def discovery(state: State):
 def trust(state: State):
     return {"trusted": RegistryGraph(AGENTS).trust()}
 
-def specialist(fn, name):
-    b = StateGraph(State)
+class DiscoveryState(TypedDict, total=False):
+    request: dict
+    candidates: list[dict]
+
+class TrustState(TypedDict, total=False):
+    request: dict
+    trusted: dict[str, bool]
+
+class SpecialistInput(TypedDict):
+    request: dict
+
+class DiscoveryOutput(TypedDict):
+    candidates: list[dict]
+
+class TrustOutput(TypedDict):
+    trusted: dict[str, bool]
+
+def specialist(fn, name, schema, output):
+    # Parallel children must not emit shared input channels back into the parent.
+    b = StateGraph(schema, input_schema=SpecialistInput, output_schema=output)
     b.add_node(name, fn)
     b.add_edge(START, name)
     b.add_edge(name, END)
@@ -61,8 +79,8 @@ def evaluator(state: State):
 def build_workflow(checkpointer=None):
     b = StateGraph(State)
     b.add_node("supervisor", supervisor)
-    b.add_node("discovery", specialist(discovery, "retrieve"))
-    b.add_node("trust", specialist(trust, "wallet_review"))
+    b.add_node("discovery", specialist(discovery, "retrieve", DiscoveryState, DiscoveryOutput))
+    b.add_node("trust", specialist(trust, "wallet_review", TrustState, TrustOutput))
     b.add_node("negotiation", negotiation)
     b.add_node("evaluator", evaluator)
     b.add_edge(START, "supervisor")

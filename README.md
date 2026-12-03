@@ -163,7 +163,7 @@ workflow = builder.compile()
 
 ### Human approval and persistence
 
-Approval happens outside the compiled graph, through a persisted pending order and a dedicated REST endpoint. This is not LangGraph interrupt/resume. Optional planning checkpoints are now persisted separately via SqliteSaver when COMMERCE_CHECKPOINT_DB is set. It nevertheless avoids retaining a live workflow process while an operator decides. In a production extension, use persistent checkpoints for multi-step planning, explicit interrupts for approval and bounded retries for evaluator feedback; keep final spending authorization independent of graph state.
+Approval happens outside the compiled graph, through a persisted pending order and a dedicated REST endpoint. This is not LangGraph interrupt/resume. Optional planning checkpoints are now persisted separately via SqliteSaver when COMMERCE_CHECKPOINT_DB is set. It nevertheless avoids retaining a live workflow process while an operator decides. The current planner supports optional SQLite checkpoints and bounded evaluator fallback. In a production extension, use explicit interrupts for approval and distributed checkpoint storage; keep final spending authorization independent of graph state.
 
 ### Proposed hierarchical supervisor design
 
@@ -526,7 +526,7 @@ Use an atomic conditional budget reservation or account-row lock in the ledger s
 
 For an illustrative workload of 100 orders/second, five candidate offers/order yields 500 offer evaluations/second; with a 10% settlement rate the system handles approximately 10 settlement operations/second. At one million orders and an assumed 4 KB/order, the raw order payload alone is approximately 4 GB before indexes, evidence, replicas and logs. Benchmark actual CPU, model latency, graph fan-out, queue delay and database contention before sizing.
 
-The current SQLite implementation serializes even read transactions with BEGIN IMMEDIATE, now performs planning outside the creation write lock and indexes wallet owners, but still scans the synthetic profiles and serializes SQLite transactions. These choices simplify the demo but constrain throughput; move expensive planning outside write locks with versioned revalidation and index wallet relationships.
+The current SQLite implementation serializes even read transactions with BEGIN IMMEDIATE. Planning now runs outside the creation write lock and wallet owners are indexed. The synthetic profiles still need to be loaded and SQLite remains a single-node throughput constraint; a production service should add versioned revalidation and durable indexes.
 
 ### Resilience and deployment
 
@@ -664,7 +664,7 @@ Export the same credentials before running Compose. The service binds to localho
 pytest -q
 ```
 
-Twelve regression tests are included for shared-wallet filtering, approval and settlement, idempotency, budget and denial, authentication, daily caps and strict integer budgets. The initial GitHub Actions run was unsuccessful; logs were unavailable. See [Actions](https://github.com/suhasagg/AgentCommerceOS/actions) for current CI status. The test suite should be rerun before any deployment.
+Fourteen regression tests are included for shared-wallet filtering, approval and settlement, idempotency, budget and denial, authentication, daily caps and strict integer budgets. GitHub Actions runs have been unsuccessful; the failing-step logs were unavailable. See [Actions](https://github.com/suhasagg/AgentCommerceOS/actions) for current CI status. The test suite should be rerun before any deployment.
 
 ```text
 AgentCommerceOS/
