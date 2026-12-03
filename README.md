@@ -8,7 +8,13 @@
 
 The architectural premise is that **intelligence can propose a commercial action, but deterministic controls must authorize it**. A planner, provider response, reputation claim or LLM output must never be treated as permission to spend money.
 
-> **Implementation status:** runnable single-node simulation reference. Native LangGraph, deterministic graph retrieval, FastAPI, browser console, SQLite ledger and policy enforcement are implemented. Real x402 payments, blockchain signing, remote provider execution, full GraphRAG synthesis, persistent LangGraph checkpoints, and distributed services are proposed extensions. This project is not affiliated with any named Web3 company. The initial CI run failed and its logs were unavailable; passing tests and production readiness have not been established.
+> **Implementation status (0.2.0):** executable single-node simulation with native hierarchical LangGraph, optional persistent SQLite checkpoints, bounded indexed graph retrieval, evidence synthesis, policy enforcement, atomic settlement and durable outbox. Optional hosted extractive synthesis is separately invoked; no live payments or remote provider execution. See [implementation matrix](docs/implementation-status.md) for remaining production work. CI success has not yet been established.
+
+## Implementation update — 0.2.0
+
+![Implemented supervisor and outbox](docs/graphics/implemented-v2.svg)
+
+The current release implements a parallel discovery/trust join, bounded evaluator fallback, optional persistent checkpoints, indexed relationship traversal, a typed simulation adapter, transactional outbox with acknowledgement, authenticated metrics, and evidence-grounded synthesis. The historical diagrams below include the original baseline and proposed target architecture; the [implementation matrix](docs/implementation-status.md) is authoritative.
 
 ## Contents
 
@@ -118,7 +124,7 @@ The diagram describes logical dependencies, not independently deployed microserv
 
 See [commerce/workflow.py](commerce/workflow.py).
 
-The implemented graph is a small, deterministic state machine:
+The original baseline graph was a small, deterministic state machine (shown for comparison):
 
 ```mermaid
 flowchart TD
@@ -127,6 +133,8 @@ flowchart TD
     N --> E["evaluator"]
     E --> EN(["END"])
 ```
+
+The current graph adds supervisor initialization, parallel discovery and trust subgraphs, explicit join, negotiation and evaluator fallback (at most three candidate attempts). Shared state uses JSON-compatible dictionaries for checkpoint storage.
 
 ### Shared workflow state
 
@@ -155,7 +163,7 @@ workflow = builder.compile()
 
 ### Human approval and persistence
 
-Approval happens outside the compiled graph, through a persisted pending order and a dedicated REST endpoint. This is not LangGraph interrupt/resume or checkpointing. It nevertheless avoids retaining a live workflow process while an operator decides. In a production extension, use persistent checkpoints for multi-step planning, explicit interrupts for approval and bounded retries for evaluator feedback; keep final spending authorization independent of graph state.
+Approval happens outside the compiled graph, through a persisted pending order and a dedicated REST endpoint. This is not LangGraph interrupt/resume. Optional planning checkpoints are now persisted separately via SqliteSaver when COMMERCE_CHECKPOINT_DB is set. It nevertheless avoids retaining a live workflow process while an operator decides. In a production extension, use persistent checkpoints for multi-step planning, explicit interrupts for approval and bounded retries for evaluator feedback; keep final spending authorization independent of graph state.
 
 ### Proposed hierarchical supervisor design
 
@@ -176,7 +184,7 @@ flowchart TD
     Q --> R["Receipt reconciliation"]
 ```
 
-This is an extension blueprint, not the current three-node implementation. Parallel specialists must join before the evaluator consumes their outputs; retries must have a deadline and attempt cap.
+This diagram remains a broader extension blueprint: the current implementation includes parallel subgraphs and bounded evaluator fallback, but not open-ended task decomposition or a durable execution queue. Parallel specialists must join before the evaluator consumes their outputs; retries must have a deadline and attempt cap.
 
 ## 5. Relationship intelligence and GraphRAG
 
@@ -234,7 +242,7 @@ flowchart LR
 
 A production graph ingestion pipeline would normalize registry events, handle chain reorgs, record provenance and materialize freshness-aware relationship edges. Use graph indexes for exact identities, vector retrieval for semantic capability matching and bounded graph traversal for dependency and risk evidence. A reranker would combine relevance and verified reputation; a grounded LLM would synthesize a proposal with citations to evidence IDs. The deterministic policy gateway would then verify the proposal separately.
 
-Suggested GraphRAG controls: maximum hop count, fan-out and token budget; minimum source freshness; cycle detection; provenance deduplication; tenant-aware access; and rejection of unverifiable or revoked attestations. Current code does not use a graph database, embeddings or an LLM.
+Suggested GraphRAG controls: maximum hop count, fan-out and token budget; minimum source freshness; cycle detection; provenance deduplication; tenant-aware access; and rejection of unverifiable or revoked attestations. Current code uses an indexed in-memory adjacency graph and bounded traversal, plus an independent evidence synthesis endpoint with optional hosted extractive LLM mode. It does not use Neo4j, embeddings or live registry data.
 
 ## 6. Order lifecycle and data model
 
@@ -290,7 +298,7 @@ erDiagram
 
 The ER diagram shows logical relations: SQLite tables do not currently enforce foreign keys between them. Orders store a typed JSON body. A uniqueness constraint on (owner, idem) prevents duplicate order creation. A ledger primary key on order_id prevents duplicate charges. Audit events record timestamps in UTC.
 
-The principal is currently derived from the hash of the configured API key. Key rotation changes that principal and therefore access to previously created orders; use a stable tenant identifier and independently rotated credentials in production.
+The principal defaults to the hash of the configured API key; COMMERCE_TENANT_ID can be configured for stable single-tenant identity. Without a configured stable tenant ID, key rotation changes that principal and therefore access to previously created orders; use a stable tenant identifier and independently rotated credentials in production.
 
 ## 7. Policy and security architecture
 
@@ -364,7 +372,7 @@ sequenceDiagram
     A-->>B: Order result
 ```
 
-SQLite serializes write transactions using BEGIN IMMEDIATE. The daily spending calculation, ledger insertion, order status update and audit event occur in the same transaction. A failure rolls back the local writes. The fixture delivery only returns capability/provider/evidence metadata; no real service was purchased or independently quality-checked.
+SQLite serializes write transactions using BEGIN IMMEDIATE. The daily spending calculation, ledger insertion, order status update and audit event occur in the same transaction. A failure rolls back the local writes. A durable outbox event is inserted in the same transaction as each successful settlement. Consumers poll and acknowledge by event ID. This is a local post-settlement notification outbox, not a live payment dispatcher. The fixture delivery only returns capability/provider/evidence metadata; no real service was purchased or independently quality-checked.
 
 ### Failure handling
 
@@ -455,6 +463,15 @@ curl "http://127.0.0.1:8000/v1/orders/$ORDER_ID/audit" \
 
 Expected result: settled, receipt.mode = simulation, amount = 120000, currency = USDC_MICRO. Audit contains created:pending, approved and simulated_settlement. These are illustrative expected outputs derived from the code, not captured execution results.
 
+### Additional 0.2.0 endpoints
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | /v1/intelligence | Graph evidence and validated extractive synthesis; no purchase |
+| GET | /v1/metrics | Authenticated ledger and outbox counts |
+| GET | /v1/outbox | Poll pending committed settlement events |
+| POST | /v1/outbox/{event_id}/ack | Idempotently acknowledge a consumed event |
+
 ### Error contract
 
 401 indicates missing/invalid API authentication; 403 indicates missing/invalid approval authentication; 404 indicates an order not found for the principal; 409 indicates a lifecycle, policy, digest, cap or idempotency conflict; 422 indicates request validation errors. The create endpoint also explicitly checks the idempotency key and may return 400 for an absent or invalid key.
@@ -509,7 +526,7 @@ Use an atomic conditional budget reservation or account-row lock in the ledger s
 
 For an illustrative workload of 100 orders/second, five candidate offers/order yields 500 offer evaluations/second; with a 10% settlement rate the system handles approximately 10 settlement operations/second. At one million orders and an assumed 4 KB/order, the raw order payload alone is approximately 4 GB before indexes, evidence, replicas and logs. Benchmark actual CPU, model latency, graph fan-out, queue delay and database contention before sizing.
 
-The current SQLite implementation serializes even read transactions with BEGIN IMMEDIATE, performs graph planning inside the creation transaction and uses a quadratic shared-wallet scan in the worst case. These choices simplify the demo but constrain throughput; move expensive planning outside write locks with versioned revalidation and index wallet relationships.
+The current SQLite implementation serializes even read transactions with BEGIN IMMEDIATE, now performs planning outside the creation write lock and indexes wallet owners, but still scans the synthetic profiles and serializes SQLite transactions. These choices simplify the demo but constrain throughput; move expensive planning outside write locks with versioned revalidation and index wallet relationships.
 
 ### Resilience and deployment
 
@@ -575,7 +592,7 @@ Further details: [integration roadmap](docs/integration-roadmap.md) and [archite
 
 ### Current observability
 
-The /health endpoint reports process status and simulation mode, and authenticated audit reads expose lifecycle events. No OpenTelemetry instrumentation, Prometheus metrics or external observability stack is currently implemented.
+The /health endpoint reports process status and simulation mode, and authenticated audit reads expose lifecycle events. Authenticated /v1/metrics now returns ledger, status and outbox counts. No OpenTelemetry instrumentation, Prometheus exporter or external observability stack is implemented.
 
 ### Proposed telemetry
 
@@ -604,7 +621,7 @@ Correlate request, order, workflow, approval and payment IDs. Avoid raw goals, c
 | Failure recovery | Reconciled ambiguous payments | No unresolved payments beyond agreed SLA |
 | Provider quality | Task-specific rubric, evaluator agreement | Defined per service |
 
-Only the existing deterministic behavioral tests are included. Benchmark datasets, LLM judging, adversarial evaluations, load tests and live protocol tests remain future work.
+Deterministic behavioral, concurrent settlement, checkpoint, evidence and API tests are included. Benchmark datasets, LLM judging, adversarial evaluations, load tests and live protocol tests remain future work.
 
 ## 13. Run and deploy
 
@@ -637,6 +654,9 @@ Export the same credentials before running Compose. The service binds to localho
 | COMMERCE_APPROVAL_KEY | Separate approval credential (24+ characters) |
 | COMMERCE_DB | SQLite file path; defaults to commerce.db |
 | COMMERCE_MODE | simulation; other values fail startup |
+| COMMERCE_CHECKPOINT_DB | Optional separate SQLite planning checkpoint file |
+| COMMERCE_TENANT_ID | Optional stable single-tenant ID |
+| OPENAI_API_KEY / COMMERCE_SYNTHESIS_MODEL | Optional hosted extractive synthesis; disabled unless explicitly requested |
 
 ## 14. Tests and repository map
 
@@ -644,7 +664,7 @@ Export the same credentials before running Compose. The service binds to localho
 pytest -q
 ```
 
-Seven regression tests are included for shared-wallet filtering, approval and settlement, idempotency, budget and denial, authentication, daily caps and strict integer budgets. The initial GitHub Actions run was unsuccessful; logs were unavailable. See [Actions](https://github.com/suhasagg/AgentCommerceOS/actions) for current CI status. The test suite should be rerun before any deployment.
+Twelve regression tests are included for shared-wallet filtering, approval and settlement, idempotency, budget and denial, authentication, daily caps and strict integer budgets. The initial GitHub Actions run was unsuccessful; logs were unavailable. See [Actions](https://github.com/suhasagg/AgentCommerceOS/actions) for current CI status. The test suite should be rerun before any deployment.
 
 ```text
 AgentCommerceOS/
@@ -656,7 +676,10 @@ AgentCommerceOS/
 │   ├── workflow.py           # Native LangGraph StateGraph
 │   ├── store.py              # Orders, approvals, ledger and audit
 │   └── static/index.html     # Browser console
+├── commerce/intelligence.py  # Evidence synthesis
+├── commerce/protocols.py     # Typed simulated payment intent
 ├── tests/test_commerce.py
+├── tests/test_extended.py
 ├── docs/
 │   ├── architecture.md
 │   ├── integration-roadmap.md

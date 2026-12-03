@@ -1,5 +1,7 @@
 """Single-node transactional demo ledger. No external payment side effects."""
 import hashlib
+import os
+from .protocols import PaymentIntent, SimulationAdapter
 import json
 import sqlite3
 import uuid
@@ -29,6 +31,10 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS ledger (
                 order_id TEXT PRIMARY KEY, owner TEXT NOT NULL, day TEXT NOT NULL,
                 amount INTEGER NOT NULL CHECK(amount > 0), receipt TEXT NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS ledger_owner_day ON ledger(owner,day)")
+            db.execute("""CREATE TABLE IF NOT EXISTS outbox (
+                event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, owner TEXT NOT NULL,
+                payload TEXT NOT NULL, created_at TEXT NOT NULL, acknowledged_at TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS audit (
                 seq INTEGER PRIMARY KEY, order_id TEXT NOT NULL,
                 event TEXT NOT NULL, at TEXT NOT NULL)""")
@@ -59,14 +65,22 @@ class Store:
         db.execute("UPDATE orders SET body=? WHERE id=?", (order.model_dump_json(), order.id))
 
     def create(self, owner, idem, request):
+        # Read first, then plan outside the money/ledger write lock.
         with self.transaction() as db:
             row = db.execute("SELECT body FROM orders WHERE owner=? AND idem=?", (owner,idem)).fetchone()
             if row:
                 existing = Order.model_validate_json(row[0])
                 if existing.request != request: raise Conflict("Idempotency key reused with different request")
                 return existing
-            plan = plan_order(request)
-            order_id = str(uuid.uuid4())
+        order_id = str(uuid.uuid4())
+        checkpoint = os.getenv("COMMERCE_CHECKPOINT_DB")
+        plan = plan_order(request, checkpoint, order_id)
+        with self.transaction() as db:
+            row = db.execute("SELECT body FROM orders WHERE owner=? AND idem=?", (owner,idem)).fetchone()
+            if row:
+                existing = Order.model_validate_json(row[0])
+                if existing.request != request: raise Conflict("Idempotency key reused with different request")
+                return existing
             status = {"allow":"ready", "approval_required":"pending", "deny":"denied"}[plan.decision]
             order = Order(id=order_id, request=request, plan=plan,
                           digest=digest_for(order_id, request, plan), status=status)
@@ -106,16 +120,16 @@ class Store:
             day = datetime.now(timezone.utc).date().isoformat()
             spent = db.execute("SELECT COALESCE(SUM(amount),0) FROM ledger WHERE owner=? AND day=?", (owner,day)).fetchone()[0]
             if spent + amount > DAILY_LIMIT: raise Conflict("Daily spending limit exceeded")
-            # Deterministic local service delivery; no remote API or chain call.
-            result = {"capability": order.request.capability, "provider": order.plan.offer.agent,
-                      "evidence": order.plan.offer.evidence, "mode": "fixture"}
-            if not result["evidence"]: raise Conflict("Service evaluation failed")
-            receipt = {"mode":"simulation", "order_id":order.id,"amount":amount,
-                       "currency":"USDC_MICRO","delivery":result}
+            intent = PaymentIntent(order_id=order.id, digest=order.digest,
+                                   payee=order.plan.offer.wallet, amount=amount)
+            receipt = SimulationAdapter().deliver(intent, order.request.capability,
+                                                  order.plan.offer.agent, order.plan.offer.evidence)
             db.execute("INSERT INTO ledger VALUES(?,?,?,?,?)",(order.id,owner,day,amount,canonical(receipt)))
             order.status,order.receipt = "settled",receipt
             self._save(db,order)
             self._event(db,order.id,"simulated_settlement")
+            db.execute("INSERT INTO outbox(event_id,order_id,owner,payload,created_at) VALUES(?,?,?,?,?)",
+                       (order.id+":settled",order.id,owner,canonical(receipt),datetime.now(timezone.utc).isoformat()))
             return order
 
     def audit(self, owner, order_id):
@@ -123,3 +137,27 @@ class Store:
             self._load(db,owner,order_id)
             return [{"event":e,"at":t} for e,t in db.execute(
                 "SELECT event,at FROM audit WHERE order_id=? ORDER BY seq",(order_id,))]
+
+    def pending_events(self, owner, limit=100):
+        with self.transaction() as db:
+            rows = db.execute("SELECT event_id,payload FROM outbox WHERE owner=? AND acknowledged_at IS NULL ORDER BY created_at,event_id LIMIT ?", (owner,limit))
+            return [{"event_id": eid, "payload": json.loads(payload)} for eid,payload in rows]
+
+    def acknowledge(self, owner, event_id):
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM outbox WHERE owner=? AND event_id=?", (owner,event_id)).fetchone():
+                raise Missing()
+            db.execute("UPDATE outbox SET acknowledged_at=COALESCE(acknowledged_at,?) WHERE owner=? AND event_id=?",
+                       (datetime.now(timezone.utc).isoformat(),owner,event_id))
+            return {"acknowledged": True}
+
+    def metrics(self, owner):
+        with self.transaction() as db:
+            statuses = {}
+            for (body,) in db.execute("SELECT body FROM orders WHERE owner=?", (owner,)):
+                status = json.loads(body)["status"]
+                statuses[status] = statuses.get(status,0)+1
+            count, amount = db.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM ledger WHERE owner=?", (owner,)).fetchone()
+            pending = db.execute("SELECT COUNT(*) FROM outbox WHERE owner=? AND acknowledged_at IS NULL",(owner,)).fetchone()[0]
+            return {"orders_by_status": statuses, "settled_count": count,
+                    "settled_micro_usdc": amount, "outbox_pending": pending}

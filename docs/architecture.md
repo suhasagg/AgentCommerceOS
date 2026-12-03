@@ -12,3 +12,9 @@
 ![Trust graph](graphics/trust-graph.svg)
 ![Settlement](graphics/settlement.svg)
 ![Protocol roadmap](graphics/integrations.svg)
+
+## Version 0.2.0
+
+The baseline has evolved to parallel specialist subgraphs, a join before negotiation, optional persistent planning checkpoints, bounded graph traversal, and an atomic post-settlement outbox. See [implementation status](implementation-status.md).
+
+![Implemented release](graphics/implemented-v2.svg)

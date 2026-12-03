@@ -7,6 +7,7 @@ services:
       COMMERCE_API_KEY: ${COMMERCE_API_KEY:?set API key}
       COMMERCE_APPROVAL_KEY: ${COMMERCE_APPROVAL_KEY:?set approval key}
       COMMERCE_MODE: simulation
+      COMMERCE_CHECKPOINT_DB: /data/checkpoints.db
     volumes:
       - ledger:/data
 volumes:
